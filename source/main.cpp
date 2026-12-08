@@ -5,6 +5,9 @@
 #include <scanning/symbolfinder.hpp>
 #include <detouring/hook.hpp>
 #include <iostream>
+#include <vector>
+#include <algorithm>
+#include <chrono>
 #include <iclient.h>
 #include <unordered_map>
 #include "ivoicecodec.h"
@@ -42,6 +45,12 @@
 
 static char decompressedBuffer[20 * 1024];
 static char recompressBuffer[20 * 1024];
+
+#define VOICEFX_RATE 24000
+#define VOICEFX_PHRASE_GAP_MS 300
+#define VOICEFX_END_PACKET_SAMPLES 960
+
+static std::vector<int16_t> g_click;
 
 Net* net_handl = nullptr;
 EightbitState* g_eightbit = nullptr;
@@ -83,8 +92,10 @@ void hook_BroadcastVoiceData(IClient* cl, uint nBytes, char* data, int64 xuid) {
  		net_handl->SendPacket(g_eightbit->ip.c_str(), g_eightbit->port, decompressedBuffer, nBytes);
 	}
 
-	if (afflicted_players.find(uid) != afflicted_players.end()) {
-		IVoiceCodec* codec = std::get<0>(afflicted_players.at(uid));
+	auto fxIt = afflicted_players.find(uid);
+	if (fxIt != afflicted_players.end()) {
+		PlayerFx& fx = fxIt->second;
+		IVoiceCodec* codec = fx.codec;
 
 		if(nBytes < STEAM_PCKT_SZ) {
 			return detour_BroadcastVoiceData.GetTrampoline<SV_BroadcastVoiceData>()(cl, nBytes, data, xuid);
@@ -102,7 +113,7 @@ void hook_BroadcastVoiceData(IClient* cl, uint nBytes, char* data, int64 xuid) {
 		#endif
 
 		//Apply audio effect
-		int eff = std::get<1>(afflicted_players.at(uid));
+		int eff = fx.effect;
 		switch (eff) {
 		case AudioEffects::EFF_BITCRUSH:
 			AudioEffects::BitCrush((uint16_t*)&decompressedBuffer, samples, g_eightbit->crushFactor, g_eightbit->gainFactor);
@@ -110,6 +121,30 @@ void hook_BroadcastVoiceData(IClient* cl, uint nBytes, char* data, int64 xuid) {
 		case AudioEffects::EFF_DESAMPLE:
 			AudioEffects::Desample((uint16_t*)&decompressedBuffer, samples, g_eightbit->desampleRate);
 			break;
+		case AudioEffects::EFF_GO:
+		case AudioEffects::EFF_COMBINE: {
+			auto now = std::chrono::steady_clock::now();
+			long long gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - fx.lastPacket).count();
+			bool newPhrase = !fx.active || gapMs > VOICEFX_PHRASE_GAP_MS;
+			if (newPhrase) {
+				fx.dsp.configure(eff == AudioEffects::EFF_GO ? &PROFILE_GO : &PROFILE_COMBINE, (float)VOICEFX_RATE);
+			}
+			int16_t* pcm = (int16_t*)decompressedBuffer;
+			fx.dsp.process(pcm, (size_t)samples);
+			if (newPhrase && g_eightbit->clicksEnabled) {
+				size_t n = std::min((size_t)samples, g_click.size());
+				for (size_t i = 0; i < n; i++) {
+					int v = (int)pcm[i] + (int)g_click[i];
+					pcm[i] = (int16_t)std::max(-32768, std::min(32767, v));
+				}
+			}
+			fx.active = true;
+			fx.lastPacket = now;
+			fx.cl = cl;
+			fx.xuid = xuid;
+			fx.steamid = *(uint64_t*)data;
+			break;
+		}
 		default:
 			break;
 		}
@@ -173,22 +208,56 @@ LUA_FUNCTION_STATIC(eightbit_enableEffect) {
 	int eff = LUA->GetNumber(2);
 
 	auto& afflicted_players = g_eightbit->afflictedPlayers;
-	if (afflicted_players.find(id) != afflicted_players.end()) {
+	auto it = afflicted_players.find(id);
+	if (it != afflicted_players.end()) {
 		if (eff == AudioEffects::EFF_NONE) {
-			IVoiceCodec* codec = std::get<0>(afflicted_players.at(id));
-			delete codec;
-			afflicted_players.erase(id);
+			delete it->second.codec;
+			afflicted_players.erase(it);
 		}
-		else {
-			std::get<1>(afflicted_players.at(id)) = eff;
+		else if (it->second.effect != eff) {
+			it->second.effect = eff;
+			it->second.active = false;
 		}
 		return 0;
 	}
-	else if(eff != AudioEffects::EFF_NONE) {
 
-		IVoiceCodec* codec = new SteamOpus::Opus_FrameDecoder();
-		codec->Init(5, 24000);
-		afflicted_players.insert(std::pair<int, std::tuple<IVoiceCodec*, int>>(id, std::tuple<IVoiceCodec*, int>(codec, eff)));
+	if (eff != AudioEffects::EFF_NONE) {
+		PlayerFx fx;
+		fx.codec = new SteamOpus::Opus_FrameDecoder();
+		fx.codec->Init(5, 24000);
+		fx.effect = eff;
+		afflicted_players.emplace(id, std::move(fx));
+	}
+	return 0;
+}
+
+LUA_FUNCTION_STATIC(eightbit_enableclicks) {
+	g_eightbit->clicksEnabled = LUA->GetBool(1);
+	return 0;
+}
+
+LUA_FUNCTION_STATIC(eightbit_think) {
+	if (!g_eightbit->clicksEnabled || g_click.empty()) return 0;
+
+	auto now = std::chrono::steady_clock::now();
+	for (auto& kv : g_eightbit->afflictedPlayers) {
+		PlayerFx& fx = kv.second;
+		if (!fx.active || !fx.cl) continue;
+		if (fx.effect != AudioEffects::EFF_GO && fx.effect != AudioEffects::EFF_COMBINE) continue;
+
+		long long gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - fx.lastPacket).count();
+		if (gapMs <= VOICEFX_PHRASE_GAP_MS) continue;
+
+		fx.active = false;
+
+		int16_t pcm[VOICEFX_END_PACKET_SAMPLES] = { 0 };
+		size_t n = std::min((size_t)VOICEFX_END_PACKET_SAMPLES, g_click.size());
+		for (size_t i = 0; i < n; i++) pcm[i] = g_click[i];
+
+		int bytesWritten = SteamVoice::CompressIntoBuffer(fx.steamid, fx.codec, (const char*)pcm, VOICEFX_END_PACKET_SAMPLES * 2, recompressBuffer, sizeof(recompressBuffer), VOICEFX_RATE);
+		if (bytesWritten > 0) {
+			detour_BroadcastVoiceData.GetTrampoline<SV_BroadcastVoiceData>()((IClient*)fx.cl, bytesWritten, recompressBuffer, fx.xuid);
+		}
 	}
 	return 0;
 }
@@ -253,6 +322,22 @@ GMOD_MODULE_OPEN()
 		LUA->PushCFunction(eightbit_setbroadcastport);
 		LUA->SetTable(-3);
 
+		LUA->PushString("EnableClicks");
+		LUA->PushCFunction(eightbit_enableclicks);
+		LUA->SetTable(-3);
+
+		LUA->PushString("Think");
+		LUA->PushCFunction(eightbit_think);
+		LUA->SetTable(-3);
+
+		LUA->PushString("EFF_GO");
+		LUA->PushNumber(AudioEffects::EFF_GO);
+		LUA->SetTable(-3);
+
+		LUA->PushString("EFF_COMBINE");
+		LUA->PushNumber(AudioEffects::EFF_COMBINE);
+		LUA->SetTable(-3);
+
 		LUA->PushString("EFF_NONE");
 		LUA->PushNumber(AudioEffects::EFF_NONE);
 		LUA->SetTable(-3);
@@ -266,6 +351,8 @@ GMOD_MODULE_OPEN()
 		LUA->SetTable(-3);
 	LUA->SetTable(-3);
 	LUA->Pop();
+
+	g_click = MakeClick((float)VOICEFX_RATE);
 
 	net_handl = new Net();
 
@@ -282,7 +369,7 @@ GMOD_MODULE_CLOSE()
 	detour_BroadcastVoiceData.Destroy();
 
 	for (auto& p : g_eightbit->afflictedPlayers) {
-		IVoiceCodec* codec = std::get<0>(p.second);
+		IVoiceCodec* codec = p.second.codec;
 		if (codec != nullptr) {
 			delete codec;
 		}
